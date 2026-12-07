@@ -493,6 +493,13 @@
     transition:.13s;
   }
   .task .acts button:hover{background:var(--surface-3);color:var(--text);border-color:#3a3a48}
+  .task .acts button:disabled{opacity:.45;cursor:wait}
+  .task .failures{font-size:11px;color:var(--text-2);margin:0 0 11px;line-height:1.7}
+  .task .failures summary{cursor:pointer;color:var(--red)}
+  .task .failures ul{list-style:none;max-height:140px;overflow-y:auto;margin-top:7px;padding-right:6px}
+  .task .failures li{padding:5px 0;border-top:1px solid var(--line-soft);overflow-wrap:anywhere}
+  .task .failures b{color:var(--text);font-weight:600}
+  .task .failures .stage{color:var(--text-3);margin-left:6px}
 
   /* ---- 骨架 ---- */
   .skel{
@@ -924,9 +931,23 @@ async function startDownload(){
 
 // ---------- 任务 ----------
 let tasksById = new Map();
+const pendingTaskActions = new Map();
+const failureStages = { register:'注册设备', series:'剧集信息', streams:'视频信息', download:'视频下载', decrypt:'视频处理', write:'保存文件', unknown:'下载' };
+function safeErrorText(message){
+  return String(message || '未知错误').replace(/(?:[a-z][a-z0-9+.-]*:)?\/\/[^\s<>"']+/gi, '[链接已隐藏]').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+async function taskRequest(url, options){
+  const response = await fetch(url, options);
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error(response.ok ? '服务返回格式异常' : `请求失败（${response.status}）`); }
+  if(!response.ok || data?.error) throw new Error(safeErrorText(data?.error || `请求失败（${response.status}）`));
+  return data;
+}
 async function refreshTasks(showAlways){
   try{
-    const list = await (await fetch('/api/tasks')).json();
+    const list = await taskRequest('/api/tasks');
+    if(!Array.isArray(list)) throw new Error('任务列表格式异常');
     renderTasks(list);
   }catch{}
 }
@@ -936,6 +957,7 @@ function renderTasks(list){
   const box = document.getElementById('taskBox');
   const wrap = document.getElementById('taskWrap');
   if(!box || !wrap) return;
+  const expandedFailures = new Set([...box.querySelectorAll('details[data-failures-id]')].filter(el => el.open).map(el => el.dataset.failuresId));
 
   if(!list.length){
     box.innerHTML = '';
@@ -949,8 +971,12 @@ function renderTasks(list){
 
   box.innerHTML = list.slice().reverse().map(t => {
     const cancelled = t.status === 'cancelled';
-    const doneAll = t.status === 'completed' || (t.total > 0 && t.done + t.failed >= t.total);
+    const doneAll = t.status === 'completed' || t.status === 'failed' || (t.total > 0 && t.done + t.failed >= t.total);
     const active = !cancelled && !doneAll && t.total > 0;
+    const canRetry = t.status === 'failed' && t.failed > 0;
+    const pending = pendingTaskActions.get(String(t.id));
+    const disabled = pending ? ' disabled' : '';
+    const failures = Array.isArray(t.failures) ? t.failures : [];
     const pct = t.total ? Math.min(100, Math.round((t.done + t.failed) / t.total * 100)) : 0;
     const state = cancelled ? '已取消' : doneAll ? (t.failed ? '已结束 · 有失败' : '已完成') : t.paused ? (t.current ? '当前集完成后暂停' : '已暂停') : t.current ? `下载中 · 第 ${t.current} 集` : '等待下载';
     return `<div class="task ${doneAll && !cancelled && !t.failed?'done':''}">
@@ -963,10 +989,15 @@ function renderTasks(list){
         <span>${t.done}/${t.total}${t.failed ? ` · <span class="fail">失败 ${t.failed}</span>` : ''} · ${state}</span>
         <span>${(t.bytes/1048576).toFixed(0)} MB</span>
       </div>
+      ${t.failed ? `<details class="failures" data-failures-id="${esc(t.id)}"${expandedFailures.has(String(t.id)) ? ' open' : ''}>
+        <summary>查看失败原因（${t.failed} 集）</summary>
+        <ul>${failures.length ? failures.map(f => `<li><b>第 ${Number.isFinite(Number(f.idx)) ? Number(f.idx) : '?'} 集</b><span class="stage">${failureStages[f.stage] || '下载'}${Number(f.attempts) > 1 ? ` · 已尝试 ${Number(f.attempts)} 次` : ''}</span><br>${esc(safeErrorText(f.message))}</li>`).join('') : '<li>未记录详细原因，可重新尝试失败集。</li>'}</ul>
+      </details>` : ''}
       <div class="acts">
-        ${active ? (t.paused ? `<button data-act="resume" data-id="${t.id}" title="继续下载后续集数">继续</button>` : `<button data-act="pause" data-id="${t.id}" title="当前集完成后暂停">暂停</button>`) : ''}
-        <button data-act="open" data-id="${t.id}">打开目录</button>
-        ${active ? `<button data-act="cancel" data-id="${t.id}">取消</button>` : ''}
+        ${active ? (t.paused ? `<button data-act="resume" data-id="${esc(t.id)}" title="继续下载后续集数"${disabled}>继续</button>` : `<button data-act="pause" data-id="${esc(t.id)}" title="当前集完成后暂停"${disabled}>暂停</button>`) : ''}
+        ${canRetry ? `<button data-act="retry" data-id="${esc(t.id)}"${disabled}>${pending === 'retry' ? '重试中…' : '重试失败'}</button>` : ''}
+        <button data-act="open" data-id="${esc(t.id)}"${disabled}>打开目录</button>
+        ${active ? `<button data-act="cancel" data-id="${esc(t.id)}"${disabled}>取消</button>` : ''}
       </div>
     </div>`;
   }).join('');
@@ -974,13 +1005,26 @@ function renderTasks(list){
   box.querySelectorAll('button[data-act]').forEach(b => {
     b.onclick = async () => {
       const act = b.dataset.act, id = b.dataset.id;
-      if(act === 'open'){
-        const t = (await (await fetch('/api/tasks')).json()).find(x => x.id === id);
-        if(t) await fetch('/api/openDir', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ dir: t.dir }) });
-        return;
+      if(pendingTaskActions.has(id)) return;
+      pendingTaskActions.set(id, act);
+      box.querySelectorAll('button[data-act]').forEach(button => { if(button.dataset.id === id) button.disabled = true; });
+      if(act === 'retry') b.textContent = '重试中…';
+      try{
+        if(act === 'open'){
+          const task = tasksById.get(id);
+          if(!task?.dir) throw new Error('任务目录不可用');
+          await taskRequest('/api/openDir', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ dir: task.dir }) });
+        }else{
+          await taskRequest(`/api/task/${act}`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ id }) });
+          if(act === 'retry') toast('失败集已重新加入下载队列');
+          await refreshTasks(true);
+        }
+      }catch(e){
+        toast('操作失败：' + safeErrorText(e.message));
+      }finally{
+        pendingTaskActions.delete(id);
+        renderTasks([...tasksById.values()]);
       }
-      await fetch(`/api/task/${act}`, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ id }) });
-      refreshTasks(true);
     };
   });
 }
@@ -994,7 +1038,7 @@ function ensureTaskPanel(){
 
 // ---------- SSE ----------
 async function onEpisodeComplete(d){
-  if(!d.ok) return;
+  if(!d.ok){ await refreshTasks(true); return; }
   if(!d.skip) toast(`第 ${d.idx} 集完成 · ${((d.size || 0)/1048576).toFixed(1)} MB`, 1500);
   let sid = d.sid || tasksById.get(String(d.taskId))?.sid;
   if(!sid){
