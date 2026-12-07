@@ -22,6 +22,20 @@ function setup() {
     }
     set innerHTML(value) {
       this.html = value;
+      if(this.id === 'taskBox') {
+        this.taskButtons = [...value.matchAll(/<button ([^>]+)>([^<]*)<\/button>/g)].map(m => {
+          const el = new Element('');
+          el.dataset.act = m[1].match(/data-act="([^"]+)"/)?.[1];
+          el.dataset.id = m[1].match(/data-id="([^"]+)"/)?.[1];
+          el.disabled = /\bdisabled\b/.test(m[1]); el.textContent = m[2];
+          return el;
+        });
+        this.failureDetails = [...value.matchAll(/<details ([^>]+)>/g)].map(m => {
+          const el = new Element('');
+          el.dataset.failuresId = m[1].match(/data-failures-id="([^"]+)"/)?.[1];
+          el.open = /\bopen\b/.test(m[1]); return el;
+        });
+      }
       if(this.id !== 'content') return;
       for(const id of this.childIds || []) ids.delete(id);
       this.childIds = [];
@@ -41,6 +55,8 @@ function setup() {
     querySelectorAll(selector) {
       if(selector === '.ep') return this.children;
       if(selector === '.ep.drag') return this.children.filter(x => x.classList.contains('drag'));
+      if(selector === 'button[data-act]') return this.taskButtons || [];
+      if(selector === 'details[data-failures-id]') return this.failureDetails || [];
       return [];
     }
     focus() {} select() {}
@@ -170,4 +186,88 @@ test('settings load and save reject HTTP failures and API error bodies without s
     assert.equal(h.ids.get('settingsModal').classList.contains('show'), true);
     assert.equal(h.ids.get('saveSettingsBtn').disabled, false);
   }
+});
+
+const failedTask = { id:'failed1', sid:'series1', title:'测试剧', quality:'1080p', status:'failed', total:3, done:1, failed:2, bytes:1024, dir:'C:\\test', failures:[
+  {idx:2, message:'注册设备失败 <script>alert(1)</script> https://private.example/video?token=secret', stage:'register', attempts:3},
+  {idx:3, message:'下载超时', stage:'download', attempts:2},
+] };
+function drawTask(h, task = failedTask) { h.run(`renderTasks(${JSON.stringify([task])})`); }
+function taskButton(h, act) { return h.ids.get('taskBox').querySelectorAll('button[data-act]').find(b => b.dataset.act === act); }
+
+test('failed task lists per-episode reasons in a persistent disclosure with URLs hidden and HTML escaped', () => {
+  const h = setup(); drawTask(h);
+  const box = h.ids.get('taskBox');
+  assert.match(box.innerHTML, /查看失败原因（2 集）/);
+  assert.match(box.innerHTML, /第 2 集[\s\S]*注册设备[\s\S]*已尝试 3 次/);
+  assert.match(box.innerHTML, /第 3 集[\s\S]*下载超时/);
+  assert.match(box.innerHTML, /&lt;script&gt;/);
+  assert.doesNotMatch(box.innerHTML, /<script>|private\.example|token=secret|https:\/\//);
+  assert.match(box.innerHTML, /链接已隐藏/);
+  assert.equal(box.querySelectorAll('details[data-failures-id]')[0].open, false);
+  box.querySelectorAll('details[data-failures-id]')[0].open = true;
+  drawTask(h);
+  assert.equal(box.querySelectorAll('details[data-failures-id]')[0].open, true);
+});
+
+test('retry button is offered only for a failed terminal task with failed episodes', () => {
+  const h = setup(); drawTask(h);
+  assert.equal(taskButton(h, 'retry').textContent, '重试失败');
+  for(const status of ['running','paused','cancelled','completed']) {
+    drawTask(h, {...failedTask, status});
+    assert.equal(taskButton(h, 'retry'), undefined);
+  }
+  drawTask(h, {...failedTask, failed:0});
+  assert.equal(taskButton(h, 'retry'), undefined);
+});
+
+test('retry posts task id once, stays disabled during refreshes, then shows the running task', async () => {
+  const h = setup(); drawTask(h);
+  let retryCalls = 0, release;
+  h.setFetch(async (url, options) => {
+    if(url === '/api/task/retry') {
+      retryCalls++;
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), {id:'failed1'});
+      return new Promise(resolve => { release = () => resolve({ok:true, status:200, json:async () => ({ok:true})}); });
+    }
+    assert.equal(url, '/api/tasks');
+    return {ok:true, status:200, json:async () => [{...failedTask, status:'running', failed:0, failures:[]}]};
+  });
+  const pending = taskButton(h, 'retry').onclick();
+  assert.equal(taskButton(h, 'retry').disabled, true);
+  drawTask(h);
+  assert.equal(taskButton(h, 'retry').disabled, true);
+  assert.equal(taskButton(h, 'retry').textContent, '重试中…');
+  await taskButton(h, 'retry').onclick();
+  assert.equal(retryCalls, 1);
+  release(); await pending;
+  assert.equal(taskButton(h, 'retry'), undefined);
+  assert.equal(taskButton(h, 'pause').disabled, false);
+  assert.equal(h.ids.get('toast').textContent, '失败集已重新加入下载队列');
+});
+
+test('task actions surface HTTP and API errors, hide URLs and restore the retry button', async () => {
+  for(const response of [
+    {ok:false,status:409,body:{error:'任务尚未结束 https://private.example/?token=secret'}},
+    {ok:true,status:200,body:{error:'任务不可重试'}},
+    {ok:false,status:500,body:{}},
+  ]) {
+    const h = setup(); drawTask(h);
+    h.setFetch(async () => ({...response,json:async () => response.body}));
+    await taskButton(h, 'retry').onclick();
+    assert.match(h.ids.get('toast').textContent, /^操作失败：/);
+    assert.doesNotMatch(h.ids.get('toast').textContent, /private\.example|token=secret|重新加入/);
+    assert.equal(taskButton(h, 'retry').disabled, false);
+    assert.equal(taskButton(h, 'retry').textContent, '重试失败');
+  }
+});
+
+test('single-episode failure updates the task card without flooding toasts', async () => {
+  const h = setup(); h.render(); h.setTasks([failedTask]);
+  h.ids.get('toast').textContent = 'existing message';
+  await h.run("onEpisodeComplete({taskId:'failed1',sid:'series1',idx:2,ok:false})");
+  assert.match(h.ids.get('taskBox').innerHTML, /查看失败原因（2 集）/);
+  assert.equal(h.ids.get('toast').textContent, 'existing message');
+  assert.equal(h.ids.get('eps').children[1].classList.contains('has'), false);
 });

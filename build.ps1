@@ -49,7 +49,7 @@ try {
 } finally { $archive.Dispose(); $output.Dispose() }
 $hash = (Get-FileHash -LiteralPath $payloadPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $buildInfo = Join-Path $buildDir 'BuildInfo.cs'
-[IO.File]::WriteAllText($buildInfo, ('internal static class BuildInfo { public const string Version = "2.0.1"; public const string PayloadHash = "' + $hash + '"; }'), [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($buildInfo, ('internal static class BuildInfo { public const string Version = "2.0.2"; public const string PayloadHash = "' + $hash + '"; }'), [Text.UTF8Encoding]::new($false))
 New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($OutputPath)) -Force | Out-Null
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'The Windows .NET Framework 4.x C# compiler is required.' }
@@ -63,4 +63,4 @@ if ($LASTEXITCODE -ne 0) { throw "C# compilation failed: $LASTEXITCODE" }
 $exeHash = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $sumsPath = Join-Path ([IO.Path]::GetDirectoryName($OutputPath)) 'SHA256SUMS.txt'
 [IO.File]::WriteAllText($sumsPath, ($exeHash + '  ' + [IO.Path]::GetFileName($OutputPath) + "`n"), [Text.UTF8Encoding]::new($false))
-[pscustomobject]@{ Output = $OutputPath; Bytes = (Get-Item -LiteralPath $OutputPath).Length; Version = '2.0.1'; NodeVersion = $runtime.Version; NodeSha256 = $runtime.NodeSha256; PayloadFiles = $files.Count; PayloadHash = $hash; Sha256 = $exeHash }
+[pscustomobject]@{ Output = $OutputPath; Bytes = (Get-Item -LiteralPath $OutputPath).Length; Version = '2.0.2'; NodeVersion = $runtime.Version; NodeSha256 = $runtime.NodeSha256; PayloadFiles = $files.Count; PayloadHash = $hash; Sha256 = $exeHash }

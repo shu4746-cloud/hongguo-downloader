@@ -5,10 +5,13 @@ downloads/
 settings.json
 **/settings.json
 **/search_identity.json
+**/device_identity.json
+**/download-errors.jsonl*
 *.log
 *.mp4
 *.part
 tests/run-*/
+tests/reliability-*/
 
 # Build outputs and official runtime downloaded by prepare-node.ps1
 dist/

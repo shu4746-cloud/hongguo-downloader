@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("红果短剧下载器 · 单文件免安装版")]
 [assembly: AssemblyProduct("红果下载器")]
 [assembly: AssemblyCompany("")]
-[assembly: AssemblyVersion("2.0.1.0")]
-[assembly: AssemblyFileVersion("2.0.1.0")]
+[assembly: AssemblyVersion("2.0.2.0")]
+[assembly: AssemblyFileVersion("2.0.2.0")]
 
 internal static class Launcher
 {
