@@ -123,7 +123,14 @@ async function findByName(name) {
 }
 
 // ---------- 任务 ----------
-const taskQueue = createTaskQueue({ downloadOne, outRoot, getSettings: () => settings, broadcast });
+function recordFailure(details) {
+  const dir = path.join(DATA_DIR, "logs");
+  const file = path.join(dir, "download-errors.jsonl");
+  fs.mkdirSync(dir, { recursive: true });
+  if (fs.existsSync(file) && fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, file + ".1");
+  fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...details }) + "\n", "utf8");
+}
+const taskQueue = createTaskQueue({ downloadOne, outRoot, getSettings: () => settings, broadcast, recordFailure });
 const { tasks, snap, create: createTask } = taskQueue;
 
 // ---------- HTTP ----------
@@ -151,7 +158,7 @@ const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   if (origin && origin !== `http://${req.headers.host}`) return json(res, 403, { error: "来源不允许" });
 
-  if (p === "/api/health") return json(res, 200, { ok: true, app: "hongguo", version: "2.0.1" });
+  if (p === "/api/health") return json(res, 200, { ok: true, app: "hongguo", version: "2.0.2" });
 
   if (p === "/api/events") {
     res.writeHead(200, {
@@ -235,6 +242,11 @@ const server = http.createServer(async (req, res) => {
     // 任务
     if (p === "/api/tasks") return json(res, 200, [...tasks.values()].map(snap));
 
+    if (p === "/api/task/retry" && req.method === "POST") {
+      const { id } = await readBody(req);
+      const t = taskQueue.retry(id);
+      return t ? json(res, 200, { ok: true, task: snap(t) }) : json(res, 400, { error: "当前任务没有可重试的失败集数" });
+    }
     if (["/api/task/pause", "/api/task/resume", "/api/task/cancel"].includes(p) && req.method === "POST") {
       const { id } = await readBody(req);
       taskQueue.act(id, p.split("/").pop());

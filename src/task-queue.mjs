@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { safeTitle } from "./app-paths.mjs";
+import { redactError } from "./request-utils.mjs";
 
 export function completeFile(file) {
   try { const stat = fs.statSync(file); return stat.isFile() && stat.size > 100000; }
   catch { return false; }
 }
 
-export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast = () => {} }) {
+export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast = () => {}, recordFailure = () => {} }) {
   const tasks = new Map(), queue = [];
   let seq = 0, running = 0;
   const limit = () => Math.max(1, Math.min(4, Number(getSettings().concurrency) || 2));
@@ -15,6 +16,7 @@ export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast =
     id: t.id, sid: t.sid, title: t.title, total: t.total, done: t.done, failed: t.failed,
     bytes: t.bytes, status: t.status, dir: t.dir, quality: t.quality,
     paused: t.paused, current: [...t.active.values()].map(v => v.ep.idx).join("、"),
+    failures: [...t.failures.values()].map(v => v.details).sort((a, b) => a.idx - b.idx),
   });
   function update(t) {
     if (t.status !== "cancelled" && t.done + t.failed === t.total) {
@@ -44,7 +46,16 @@ export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast =
     } catch (e) {
       if (t.status !== "cancelled") {
         t.failed++;
-        broadcast("ep", { taskId: t.id, sid: t.sid, idx: ep.idx, ok: false, error: String(e.message || e) });
+        const details = {
+          idx: ep.idx, message: redactError(e.message || e), stage: e.stage || "unknown",
+          attempts: Number(e.attempts) || 1, code: String(e.code || ""),
+          ...(e.httpStatus ? { httpStatus: e.httpStatus } : {}),
+          ...(e.retryAt ? { retryAt: e.retryAt } : {}),
+        };
+        t.failures.set(ep.idx, { ep, details });
+        try { recordFailure({ taskId: t.id, sid: t.sid, title: t.title, ...details }); }
+        catch (logError) { console.error("保存下载错误日志失败：" + redactError(logError.message)); }
+        broadcast("ep", { taskId: t.id, sid: t.sid, idx: ep.idx, ok: false, error: details.message, ...details });
       }
     } finally {
       t.active.delete(ep.idx);
@@ -77,7 +88,7 @@ export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast =
       id: `t${++seq}`, sid: String(sid), title, total: episodes.length,
       done: 0, failed: 0, bytes: 0, status: "running", dir,
       quality: quality || getSettings().quality || "1080p", paused: false,
-      active: new Map(), createdAt: Date.now(),
+      active: new Map(), failures: new Map(), createdAt: Date.now(),
     };
     tasks.set(t.id, t);
     episodes.forEach(ep => queue.push({ taskId: t.id, ep }));
@@ -99,5 +110,15 @@ export function createTaskQueue({ downloadOne, outRoot, getSettings, broadcast =
     pump();
   }
   function shutdown() { for (const t of tasks.values()) act(t.id, "cancel"); }
-  return { tasks, snap, create, act, pump, shutdown };
+  function retry(id) {
+    const t = tasks.get(id);
+    if (!t || t.status !== "failed" || t.active.size || !t.failures.size) return null;
+    const episodes = [...t.failures.values()].map(v => v.ep);
+    t.failures.clear(); t.failed = 0; t.status = "running"; t.paused = false;
+    episodes.forEach(ep => queue.push({ taskId: t.id, ep }));
+    broadcast("task", snap(t));
+    pump();
+    return t;
+  }
+  return { tasks, snap, create, act, pump, shutdown, retry };
 }

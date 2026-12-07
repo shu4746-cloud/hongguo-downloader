@@ -1,10 +1,8 @@
 // search.mjs —— 红果 App 搜索（可用版）
 import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
-import { CACHE_DIR } from "./app-paths.mjs";
 import { createRequire } from "node:module";
-import { registerDevice } from "./hgdl.mjs";
+import { getDeviceIdentity } from "./hgdl.mjs";
 
 const require = createRequire(import.meta.url);
 const legacySign = require("./hglib/sign-legacy.cjs");
@@ -159,37 +157,8 @@ export function parseSearchResult(json) {
   return out;
 }
 
-// ---------- 搜索专用设备（复用，不每集换）----------
-const IDENTITY_FILE = path.join(CACHE_DIR, "search_identity.json");
-let cachedIdentity = null;
-
-function loadIdentity() {
-  if (cachedIdentity) return cachedIdentity;
-  try {
-    const j = JSON.parse(fs.readFileSync(IDENTITY_FILE, "utf8"));
-    if (j.device_id && j.iid && j.cdid && Date.now() - j.at < 24 * 60 * 60 * 1000) {
-      cachedIdentity = j;
-      return j;
-    }
-  } catch {}
-  return null;
-}
-
-function saveIdentity(id) {
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(IDENTITY_FILE, JSON.stringify({ ...id, at: Date.now() }));
-  } catch {}
-  cachedIdentity = id;
-}
-
-async function getSearchIdentity() {
-  const got = loadIdentity();
-  if (got) return got;
-  const id = await registerDevice();
-  saveIdentity(id);
-  return id;
-}
+// Search and playback share one valid cached identity.
+const getSearchIdentity = () => getDeviceIdentity();
 
 /** 预热：启动时注册一次搜索设备 */
 export async function warmupSearchIdentity() {
@@ -252,11 +221,7 @@ export async function search(keyword, opts = {}) {
     }
   }
 
-  let identity = loadIdentity();
-  if (!identity) {
-    identity = await registerDevice();
-    saveIdentity(identity);
-  }
+  const identity = await getDeviceIdentity();
 
   const seen = new Map();
   const offsets = opts.offsets || [0, 20];
@@ -272,15 +237,7 @@ export async function search(keyword, opts = {}) {
 
   let pageResults = await doSearch(identity);
 
-  // 全部失败 -> 换新设备重试一次
-  if (pageResults.every(r => r.length === 0)) {
-    try {
-      const fresh = await registerDevice();
-      saveIdentity(fresh);
-      pageResults = await doSearch(fresh);
-      identity = fresh;
-    } catch {}
-  }
+  // Empty results do not invalidate an otherwise valid device identity.
 
   // 推荐流补充
   let recMatched = [];

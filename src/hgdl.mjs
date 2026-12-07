@@ -4,6 +4,9 @@ import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { CACHE_DIR } from "./app-paths.mjs";
+import { createIdentityStore } from "./identity-cache.mjs";
+import { requestWithRetry, DownloadError, redactError } from "./request-utils.mjs";
 import { deriveSpadeKeyHex, decryptCencMp4 } from "./cenc.mjs";
 
 const require = createRequire(import.meta.url);
@@ -31,9 +34,7 @@ function pyEnc(vals) {
   }).join("&");
 }
 
-const requestSignal = (signal, timeout) => signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
-
-export async function registerDevice({ signal } = {}) {
+async function registerFreshDevice({ signal } = {}) {
   const now = Date.now();
   const cdid = crypto.randomUUID();
   const header = {
@@ -53,7 +54,7 @@ export async function registerDevice({ signal } = {}) {
   const { data } = deviceCrypto.sealRegisterPayload({ header, genTime: now });
   const host = REGISTER_HOSTS[regIdx++ % REGISTER_HOSTS.length];
   const url = `https://${host}/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1`;
-  const r = await fetch(url, {
+  const { value: j, attempts } = await requestWithRetry(url, {
     method: "POST",
     headers: {
       "User-Agent": "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)",
@@ -61,16 +62,22 @@ export async function registerDevice({ signal } = {}) {
       "x-ss-dp": "8662", "x-ss-req-ticket": String(now), "x-vc-bdturing-sdk-version": "4.0.3.cn", lc: "101",
       "sdk-version": "2", "passport-sdk-version": "5051452", "x-neptune": "-8|50:51:59:30:40:47:49:39", "x-ss-stub": md5hex(data),
     },
-    body: data, signal: requestSignal(signal, 15000),
-  });
-  const t = await r.text();
-  if (!t.length) throw new Error(`注册空响应 HTTP ${r.status}`);
-  const j = JSON.parse(t);
+    body: data, signal,
+  }, { stage: "register", timeoutMs: 15000 });
   const pick = (n) => { const s = j[`${n}_str`], v = j[n]; const val = (s === undefined || s === null || s === "") ? v : s; if (typeof val === "number") return val > 0 ? String(val) : ""; return typeof val === "string" && /^\d{1,30}$/.test(val) && /[1-9]/.test(val) ? val : ""; };
   const device_id = pick("device_id"), iid = pick("install_id");
-  if (!device_id || !iid) throw new Error(`注册失败: ${t.slice(0, 120)}`);
+  if (!device_id || !iid) throw new DownloadError("注册设备被服务拒绝，请稍后重试", { stage: "register", code: "REGISTRATION_REJECTED", attempts, retryable: false });
   return { device_id, iid, cdid };
 }
+
+const identityStore = createIdentityStore({
+  cacheFile: path.join(CACHE_DIR, "device_identity.json"),
+  legacyFiles: [path.join(CACHE_DIR, "search_identity.json")],
+  register: registerFreshDevice,
+});
+export async function getDeviceIdentity(options = {}) { return identityStore.get(options); }
+// Keep existing callers compatible while reusing the same valid identity.
+export async function registerDevice(options = {}) { return getDeviceIdentity(options); }
 
 const expand = (n, d = 0) => {
   if (d > 10) return n;
@@ -81,13 +88,13 @@ const expand = (n, d = 0) => {
 };
 
 export async function getEpisodeList(seriesId, { signal } = {}) {
-  const identity = await registerDevice({ signal });
+  const identity = await getDeviceIdentity({ signal });
   const host = PLAYBACK_HOSTS[hostIdx++ % PLAYBACK_HOSTS.length];
   const rt = Date.now(), kh = Math.floor(rt / 1000);
   const query = pyEnc({ ...DETAIL_DEVICE, ...identity, ts: String(kh), _rticket: String(rt) });
   const body = gzipSync(Buffer.from(JSON.stringify({ biz_param: DETAIL_BIZ, dr_scene: "preload", series_id: String(seriesId) })));
   const sig = signPlayer({ query, body, ts: kh });
-  const r = await fetch(`https://${host}${DETAIL_PATH}?${query}`, {
+  const { value: j, attempts } = await requestWithRetry(`https://${host}${DETAIL_PATH}?${query}`, {
     method: "POST",
     headers: {
       "User-Agent": PLAYBACK_UA, Accept: "application/json; charset=utf-8,application/x-protobuf",
@@ -97,23 +104,22 @@ export async function getEpisodeList(seriesId, { signal } = {}) {
       "x-tt-store-region": "cn", "x-tt-store-region-src": "did",
       "Content-Type": "application/json; charset=UTF-8", "Content-Encoding": "gzip", "x-ss-stub": sig["x-ss-stub"],
     },
-    body, signal: requestSignal(signal, 30000),
-  });
-  const t = await r.text();
-  if (!t.length) throw new Error("剧集列表空响应");
-  const j = JSON.parse(t);
-  if (j.code !== 0) throw new Error(`code=${j.code} ${j.message}`);
-  const sid = Object.keys(j.data)[0];
-  return j.data[sid].video_data;
+    body, signal,
+  }, { stage: "series", timeoutMs: 30000 });
+  if (j.code !== 0) throw new DownloadError(`获取剧集失败：服务返回 code=${j.code}`, { stage: "series", code: String(j.code), attempts, retryable: false });
+  const sid = Object.keys(j.data || {})[0];
+  const videoData = j.data?.[sid]?.video_data;
+  if (!videoData || !Array.isArray(videoData.video_list)) throw new DownloadError("获取剧集失败：服务器未返回有效列表", { stage: "series", code: "INVALID_RESPONSE", attempts, retryable: false });
+  return videoData;
 }
 
 export async function getStreams(vid, { signal } = {}) {
-  const identity = await registerDevice({ signal });
+  const identity = await getDeviceIdentity({ signal });
   const host = PLAYBACK_HOSTS[hostIdx++ % PLAYBACK_HOSTS.length];
   const rt = Date.now(), kh = Math.floor(rt / 1000);
   const query = pyEnc({ ...TAB_DEVICE, ...identity, ...TAB_VALUES, video_id: vid, ts: String(kh), _rticket: String(rt) });
   const sig = signPlayer({ query, body: null, ts: kh });
-  const r = await fetch(`https://${host}${VIDEO_TAB_PATH}?${query}`, {
+  const { value: json, attempts } = await requestWithRetry(`https://${host}${VIDEO_TAB_PATH}?${query}`, {
     method: "GET",
     headers: {
       "User-Agent": PLAYBACK_UA, Accept: "application/json; charset=utf-8,application/x-protobuf",
@@ -122,11 +128,10 @@ export async function getStreams(vid, { signal } = {}) {
       "x-ladon": sig["x-ladon"], "x-argus": sig["x-argus"], "x-tt-dt": "",
       "x-tt-store-region": "cn", "x-tt-store-region-src": "did", "x-tt-request-tag": "t=0;n=0",
     },
-    signal: requestSignal(signal, 20000),
-  });
-  const t = await r.text();
-  if (!t.length) throw new Error("取址空响应");
-  const full = expand(JSON.parse(t));
+    signal,
+  }, { stage: "streams", timeoutMs: 20000 });
+  if (json.code != null && json.code !== 0) throw new DownloadError(`获取视频信息失败：服务返回 code=${json.code}`, { stage: "streams", code: String(json.code), attempts, retryable: false });
+  const full = expand(json);
   const streams = [];
   const walk = (n) => {
     if (!n || typeof n !== "object") return;
@@ -154,12 +159,11 @@ export async function downloadOne(vid, dest, opts = {}) {
   const prefer = opts.prefer || "1080p";
   opts.signal?.throwIfAborted();
   const streams = await getStreams(vid, { signal: opts.signal });
-  if (!streams.length) throw new Error("无流");
+  if (!streams.length) throw new DownloadError("服务未返回可用视频流", { stage: "streams", code: "NO_STREAM", attempts: 1, retryable: false });
   const pick = streams.find(s => s.def === prefer) || streams[0];
-  const r = await fetch(pick.url, { headers: { "User-Agent": PLAYBACK_UA }, signal: requestSignal(opts.signal, 180000) });
-  if (!r.ok) throw new Error(`下载 HTTP ${r.status}`);
-  const enc = Buffer.from(await r.arrayBuffer());
+  const { value: enc } = await requestWithRetry(pick.url, { headers: { "User-Agent": PLAYBACK_UA }, signal: opts.signal }, { stage: "download", timeoutMs: 180000, read: "buffer", backupUrl: pick.backup });
   let out = enc, decInfo = "未加密";
+  try {
   if (pick.encrypt && pick.spade_a) {
     const keyHex = deriveSpadeKeyHex(pick.spade_a);
     if (!keyHex) throw new Error("spade_a 派生失败");
@@ -167,13 +171,17 @@ export async function downloadOne(vid, dest, opts = {}) {
     out = res.out;
     decInfo = `解密 ${res.decrypted}/${res.sampleCount} 样本`;
   }
+  } catch (error) { throw new DownloadError("视频处理失败：" + redactError(error.message), { stage: "decrypt", code: "DECRYPT_FAILED", attempts: 1, retryable: false }); }
   opts.signal?.throwIfAborted();
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
   const temp = dest + "." + crypto.randomUUID() + ".part";
   try {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(temp, out);
     opts.signal?.throwIfAborted();
     fs.renameSync(temp, dest);
+  } catch (error) {
+    opts.signal?.throwIfAborted();
+    throw new DownloadError("保存文件失败：" + redactError(error.message), { stage: "write", code: error.code || "WRITE_FAILED", attempts: 1, retryable: false });
   } finally {
     try { fs.unlinkSync(temp); } catch {}
   }
