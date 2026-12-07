@@ -21,7 +21,7 @@ jobs:
         run: ./scripts/prepare-node.ps1
       - name: Run offline regression tests
         run: |
-          & ./.node-runtime/node.exe --test tests/backend.test.mjs ui-regression.test.cjs
+          & ./.node-runtime/node.exe --test tests/backend.test.mjs tests/reliability.test.mjs ui-regression.test.cjs
           if ($LASTEXITCODE -ne 0) { throw "Regression tests failed: $LASTEXITCODE" }
       - name: Build portable executable
         run: ./build.ps1
