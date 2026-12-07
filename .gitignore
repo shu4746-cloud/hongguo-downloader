@@ -13,6 +13,7 @@ tests/run-*/
 # Build outputs and official runtime downloaded by prepare-node.ps1
 dist/
 .node-runtime/
+.build/
 payload.zip
 BuildInfo.cs
 *.exe
