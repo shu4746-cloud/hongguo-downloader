@@ -1,0 +1,47 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare verified official Node.js runtime
+        run: ./scripts/prepare-node.ps1
+      - name: Run offline regression tests
+        run: |
+          & ./.node-runtime/node.exe --test tests/backend.test.mjs ui-regression.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Regression tests failed: $LASTEXITCODE" }
+      - name: Build portable executable
+        run: ./build.ps1
+      - name: Check packaged startup without network video access
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP 'hongguo-packaged-test'
+          $arguments = @('--self-test', '--data-dir', ('"' + $testRoot + '"'))
+          $process = Start-Process -FilePath ./dist/红果下载器.exe -ArgumentList $arguments -PassThru -Wait -WindowStyle Hidden
+          if ($process.ExitCode -ne 0) {
+            Get-Content -LiteralPath (Join-Path $testRoot 'data/launcher.log') -ErrorAction SilentlyContinue
+            throw "Packaged startup failed: $($process.ExitCode)"
+          }
+          $report = Get-Content -LiteralPath (Join-Path $testRoot 'data/self-test-report.json') -Raw | ConvertFrom-Json
+          if (-not $report.ok -or -not $report.pageLoaded) { throw 'Packaged startup report did not pass.' }
+          $report | ConvertTo-Json -Depth 5
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-windows-x64
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
