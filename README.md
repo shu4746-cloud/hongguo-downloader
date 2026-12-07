@@ -6,7 +6,7 @@ Windows 单文件免安装工具，支持按剧名搜索、批量选集、多档
 
 **[下载最新版 EXE](https://github.com/shu4746-cloud/hongguo-downloader/releases/latest)** · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/shu4746-cloud/hongguo-downloader/issues)
 
-普通用户下载 Release 中的 `红果下载器.exe`，双击即可使用，不需要安装 Node.js 或开发工具。
+普通用户下载 Release 中的 `hongguo-downloader.exe`，双击即可使用，不需要安装 Node.js 或开发工具。程序窗口名称仍为“红果下载器”。
 
 本项目是独立的非官方工具，与相关内容平台没有隶属关系。请仅处理你有权下载和保存的内容。
 
@@ -27,7 +27,7 @@ Windows 单文件免安装工具，支持按剧名搜索、批量选集、多档
 
 环境要求：Windows 10/11 64 位，已安装 Microsoft Edge 或 Google Chrome。程序优先使用 Edge，并为本应用使用独立的浏览器配置目录。
 
-1. 打开 [Releases](https://github.com/shu4746-cloud/hongguo-downloader/releases/latest)，下载 `红果下载器.exe`。
+1. 打开 [Releases](https://github.com/shu4746-cloud/hongguo-downloader/releases/latest)，下载 `hongguo-downloader.exe`。
 2. 双击启动。首次运行需要释放内嵌资源，之后会复用缓存。
 3. 输入剧名并搜索，点击结果进入剧集详情。
 4. 选择集数和画质，点击“开始下载”。
