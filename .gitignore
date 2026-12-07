@@ -1,0 +1,31 @@
+# Runtime data and downloaded content
+src/out/
+out/
+downloads/
+settings.json
+**/settings.json
+**/search_identity.json
+*.log
+*.mp4
+*.part
+tests/run-*/
+
+# Build outputs and official runtime downloaded by prepare-node.ps1
+dist/
+.node-runtime/
+payload.zip
+BuildInfo.cs
+*.exe
+*.pdb
+*.zip
+*.7z
+node_modules/
+
+# Editors and local secrets
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
