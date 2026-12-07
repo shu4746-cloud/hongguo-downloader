@@ -1,15 +1,23 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { createTaskQueue } from "../src/task-queue.mjs";
-import { safeTitle } from "../src/app-paths.mjs";
-import { downloadOne } from "../src/hgdl.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const runDir = fs.mkdtempSync(path.join(here, "run-"));
+const tempRoot = path.resolve(os.tmpdir());
+const runDir = fs.mkdtempSync(path.join(tempRoot, "hongguo-backend-test-"));
+after(() => {
+  assert.equal(path.dirname(path.resolve(runDir)), tempRoot);
+  assert.ok(path.basename(runDir).startsWith("hongguo-backend-test-"));
+  fs.rmSync(runDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+});
+process.env.HG_DATA_DIR = path.join(runDir, "isolated-data");
+const { createTaskQueue } = await import("../src/task-queue.mjs");
+const { safeTitle } = await import("../src/app-paths.mjs");
+const { downloadOne } = await import("../src/hgdl.mjs");
 const tick = () => new Promise(r => setImmediate(r));
 function harness(concurrency = 1) {
   const settings = { concurrency, quality: "720p" }, pending = [], events = [];
@@ -115,13 +123,35 @@ test("download writes atomically and cancellation reaches metadata and media req
     const rejected = assert.rejects(downloadOne("cancel",dest,{signal:controller.signal}),{name:"AbortError"});
     await started; controller.abort(); await rejected;
     assert.ok(mediaSignal.aborted);
-    assert.ok(requested.slice(-3).every(r=>r.signal.aborted));
+    assert.ok(requested.slice(-2).every(r=>r.signal.aborted));
+    assert.equal(requested.filter(r=>r.url.includes("device_register")).length,1);
     assert.deepEqual(fs.readFileSync(dest),bytes);
     assert.deepEqual(fs.readdirSync(path.dirname(dest)),["001.mp4"]);
     const calls=requested.length;
     await assert.rejects(downloadOne("aborted",dest,{signal:controller.signal}),{name:"AbortError"});
     assert.equal(requested.length,calls);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("downloadOne uses the API backup without repeating identity or metadata requests",async()=>{
+  const originalFetch=globalThis.fetch;
+  const calls=[];
+  const primary="https://primary.unit.test/video.mp4",backup="https://backup.unit.test/video.mp4";
+  const dest=path.join(runDir,"backup","001.mp4"),bytes=Buffer.alloc(120005,7);
+  globalThis.fetch=async url=>{
+    calls.push(url);
+    if(url.includes("device_register"))return Response.json({device_id_str:"12345",install_id_str:"56789"});
+    if(url.includes("multi_video_model"))return Response.json({video_list:[{main_url:primary,backup_url:backup,video_meta:{definition:"720p"},encrypt_info:{encrypt:0}}]});
+    if(url===primary)throw new TypeError("fetch failed",{cause:{code:"UND_ERR_CONNECT_TIMEOUT"}});
+    assert.equal(url,backup);return new Response(bytes);
+  };
+  try {
+    const result=await downloadOne("backup-test",dest,{prefer:"720p"});
+    assert.equal(result.size,bytes.length);assert.deepEqual(fs.readFileSync(dest),bytes);
+    assert.equal(calls.filter(url=>url.includes("multi_video_model")).length,1);
+    assert.ok(calls.filter(url=>url.includes("device_register")).length<=1);
+    assert.deepEqual(calls.filter(url=>url===primary||url===backup),[primary,backup]);
+  } finally {globalThis.fetch=originalFetch;}
 });
 
 test("GUI starts from arbitrary cwd, serves assets/local index and persists data separately", async () => {
@@ -157,6 +187,21 @@ test("GUI starts from arbitrary cwd, serves assets/local index and persists data
     r=await fetch(base+"/api/settings",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({quality:"360p"})});
     assert.equal(r.status,500);
     assert.equal((await(await fetch(base+"/api/settings")).json()).quality,"480p");
+    r=await fetch(base+"/api/start",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({sid:"offline-test",title:"offline-error",episodes:[{idx:1,vid:"offline-episode"}]})});
+    assert.equal(r.status,200);
+    let failedTask;
+    for(let i=0;i<20;i++){
+      failedTask=(await(await fetch(base+"/api/tasks")).json())[0];
+      if(failedTask.status==="failed")break;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.equal(failedTask.failures[0].stage,"register");
+    const logFile=path.join(data,"logs","download-errors.jsonl");
+    const errorRecord=JSON.parse(fs.readFileSync(logFile,"utf8").trim());
+    assert.equal(errorRecord.idx,1);assert.equal(errorRecord.stage,"register");
+    assert.ok(!JSON.stringify(errorRecord).includes("https://"));
+    r=await fetch(base+"/api/task/retry",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:failedTask.id})});
+    assert.equal(r.status,200);
     assert.deepEqual(fs.readdirSync(cwd),[]);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
